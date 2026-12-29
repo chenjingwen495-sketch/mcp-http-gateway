@@ -70,7 +70,7 @@ ADMIN_SESSION_TTL = 12 * 3600     # Admin session TTL in seconds
 MAX_BODY_BYTES = 2 * 1024 * 1024  # Max HTTP request body size (2MB)
 MAX_LOGIN_FAIL_ENTRIES = 1024     # Cap in-memory login rate-limit table
 BIZ_WORKERS = max(1, min(int(os.environ.get("GATEWAY_BIZ_WORKERS", "3")), 8))
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 _STARTED_AT = time.time()
 
 VALID_ROLES = ("dev", "biz")
@@ -114,6 +114,31 @@ def log(msg):
         _rotate_log_if_needed()
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg + "\n")
+
+
+def read_recent_logs(limit=50, keyword=""):
+    """Read up to the last 256KB of LOG_PATH, optionally filter by keyword, and return newest first."""
+    limit = max(1, min(int(limit), 200))
+    kw = (keyword or "").strip().lower()
+    with _log_lock:
+        if not os.path.exists(LOG_PATH):
+            return []
+        try:
+            with open(LOG_PATH, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                read_bytes = min(size, 256 * 1024)
+                f.seek(size - read_bytes)
+                raw = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            return []
+    lines = [line.rstrip("\r") for line in raw.splitlines() if line.strip()]
+    # If we started mid-file, drop the likely truncated first line
+    if size > 256 * 1024 and len(lines) > 1:
+        lines = lines[1:]
+    if kw:
+        lines = [line for line in lines if kw in line.lower()]
+    return list(reversed(lines[-limit:]))
 
 
 def lan_ip():
@@ -676,14 +701,18 @@ def _business_server():
 
 CREDENTIAL_FIELDS = {
     "mysql": ["MYSQL_HOST", "MYSQL_PORT", "MYSQL_USER", "MYSQL_PASS", "MYSQL_DB"],
+    "postgres": ["PG_HOST", "PG_PORT", "PG_USER", "PG_PASS", "PG_DB", "PG_SSLMODE"],
     "mongo": ["MONGO_HOST", "MONGO_PORT", "MONGO_USER", "MONGO_PASS", "MONGO_DB", "MONGO_AUTH_SOURCE"],
 }
+OPTIONAL_CREDENTIAL_FIELDS = {"PG_SSLMODE", "MONGO_AUTH_SOURCE"}
 _KEY_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_-]{7,127})\b")
 
 
 def _backend_type(env):
     if "MYSQL_HOST" in env:
         return "mysql"
+    if "PG_HOST" in env:
+        return "postgres"
     if "MONGO_HOST" in env:
         return "mongo"
     return None
@@ -1050,6 +1079,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"backends": out})
         elif path == "/admin/api/keys":
             self._send_json(200, {"keys": list_keys_detail()})
+        elif path == "/admin/api/logs":
+            raw_limit = _query_param(query, "limit")
+            try:
+                limit = int(raw_limit) if raw_limit else 50
+            except ValueError:
+                limit = 50
+            keyword = _query_param(query, "q") or ""
+            lines = read_recent_logs(limit=limit, keyword=keyword)
+            self._send_json(200, {
+                "lines": lines,
+                "count": len(lines),
+                "log_file": os.path.basename(LOG_PATH),
+            })
         elif path == "/admin/api/client-config":
             key = _query_param(query, "key")
             if key not in load_keys():
@@ -1120,6 +1162,9 @@ class Handler(BaseHTTPRequestHandler):
                 v = str(fields[k]).strip()
                 if not v:
                     if k.endswith("_PASS"):
+                        continue
+                    if k in OPTIONAL_CREDENTIAL_FIELDS:
+                        env[k] = ""
                         continue
                     self._send_json(400, {"error": "%s cannot be empty" % k})
                     return

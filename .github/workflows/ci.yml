@@ -1,0 +1,236 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    name: Syntax & Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: scripts/requirements-mcp.txt
+
+      - name: Install backend dependencies
+        run: pip install -r scripts/requirements-mcp.txt
+
+      - name: Compile-check Python files
+        run: |
+          python -m py_compile mcp-http-gateway.py \
+            scripts/check-db-connection.py \
+            scripts/mcp-mysql-readonly.py \
+            scripts/mcp-postgres-readonly.py \
+            scripts/mcp-mongodb-readonly.py
+
+      - name: Run end-to-end smoke test
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python - <<'EOF'
+          import importlib.util
+          import json
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          PORT = 18787
+          BASE = f"http://127.0.0.1:{PORT}"
+
+          def http_req(method, path, body=None, headers=None):
+              hdrs = dict(headers or {})
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode("utf-8")
+                  hdrs.setdefault("Content-Type", "application/json")
+              req = urllib.request.Request(BASE + path, data=data, headers=hdrs, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return resp.status, resp.read().decode("utf-8")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8")
+
+          def load_mod(name, path):
+              spec = importlib.util.spec_from_file_location(name, path)
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              return mod
+
+          tmp = tempfile.mkdtemp(prefix="mcp_gw_ci_")
+          proc = None
+          try:
+              shutil.copyfile("gateway-config.example.json", os.path.join(tmp, "gateway-config.json"))
+              env = dict(os.environ)
+              env["GATEWAY_DATA_DIR"] = tmp
+              env["GATEWAY_PORT"] = str(PORT)
+              proc = subprocess.Popen(
+                  [sys.executable, "-u", "mcp-http-gateway.py"],
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+              )
+
+              for _ in range(40):
+                  try:
+                      st, body = http_req("GET", "/health")
+                      if st == 200 and body == "ok":
+                          break
+                  except Exception:
+                      pass
+                  time.sleep(0.2)
+              else:
+                  raise RuntimeError("Gateway failed to become ready")
+
+              st, guide = http_req("GET", "/guide")
+              assert st == 200 and "mysql-readonly" in guide and "postgres-readonly" in guide and "mongodb-readonly" in guide
+
+              st, admin_html = http_req("GET", "/admin")
+              assert st == 200 and "logsBox" in admin_html
+
+              with open(os.path.join(tmp, "admin-password.txt"), encoding="utf-8") as f:
+                  admin_pw = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")][0]
+              with open(os.path.join(tmp, "mcp-gateway-keys.txt"), encoding="utf-8") as f:
+                  dev_key = [l.strip().split("#", 1)[0].strip() for l in f if l.strip() and not l.strip().startswith("#")][0]
+
+              st, body = http_req("POST", "/admin/api/login", {"password": admin_pw})
+              assert st == 200
+              adm_hdr = {"X-Admin-Token": json.loads(body)["token"]}
+
+              for ep in ("/admin/api/status", "/admin/api/config", "/admin/api/keys", "/admin/api/logs"):
+                  st, _ = http_req("GET", ep, headers=adm_hdr)
+                  assert st == 200, f"{ep} returned {st}"
+
+              # Verify external key rejected on admin API
+              st, _ = http_req("GET", "/admin/api/logs", headers={"X-Admin-Token": dev_key})
+              assert st == 401
+
+              st, body = http_req("POST", "/admin/api/keys", {"label": "ci-biz", "role": "biz"}, headers=adm_hdr)
+              assert st == 200
+              biz_key = json.loads(body)["key"]
+
+              # Unauthenticated /mcp
+              st, _ = http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+              assert st == 401
+
+              dev_hdr = {"Authorization": f"Bearer {dev_key}"}
+              biz_hdr = {"Authorization": f"Bearer {biz_key}"}
+
+              st, body = http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=dev_hdr)
+              dev_tools = set(t["name"] for t in json.loads(body)["result"]["tools"])
+              assert dev_tools == {"mysql_query", "postgres_query", "mongo_query"}, dev_tools
+
+              st, body = http_req("POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=biz_hdr)
+              biz_tools = set(t["name"] for t in json.loads(body)["result"]["tools"])
+              assert biz_tools == {"mysql_query", "postgres_query"}, biz_tools
+
+              st, body = http_req("POST", "/mcp", {
+                  "jsonrpc": "2.0",
+                  "id": 3,
+                  "method": "tools/call",
+                  "params": {"name": "mongo_query", "arguments": {"operation": "list_collections"}},
+              }, headers=biz_hdr)
+              assert st == 200 and json.loads(body)["error"]["code"] == -32001
+
+              # Verify /admin/api/logs returns filtered & bounded entries
+              st, body = http_req("GET", "/admin/api/logs?limit=2&q=tools/list", headers=adm_hdr)
+              log_data = json.loads(body)
+              assert st == 200 and 1 <= len(log_data["lines"]) <= 2
+              assert all("tools/list" in line for line in log_data["lines"])
+
+              # MySQL read-only guardrails
+              mysql_mod = load_mod("mysql_ro", "scripts/mcp-mysql-readonly.py")
+              mysql_mod.assert_select_only("# comment\nSELECT 'a\\'b;c'")
+              for bad in ("DELETE FROM t", "SELECT 1; DROP TABLE t", "# c\nUPDATE t SET a=1", "SELECT 'a' INTO OUTFILE '/tmp/x'"):
+                  try:
+                      mysql_mod.assert_select_only(bad)
+                      raise AssertionError(f"MySQL should have rejected: {bad}")
+                  except ValueError:
+                      pass
+
+              # PostgreSQL read-only guardrails
+              pg_mod = load_mod("pg_ro", "scripts/mcp-postgres-readonly.py")
+              pg_mod.assert_select_only("/* ok */ SELECT $$a;delete$$ AS txt")
+              for bad in (
+                  "DELETE FROM users",
+                  "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+                  "SELECT 1; DROP TABLE users",
+                  "COPY users TO '/tmp/u.csv'",
+                  "SELECT * INTO new_tbl FROM users",
+                  "SELECT pg_read_file('/etc/passwd')",
+              ):
+                  try:
+                      pg_mod.assert_select_only(bad)
+                      raise AssertionError(f"PostgreSQL should have rejected: {bad}")
+                  except ValueError:
+                      pass
+
+              print("CI SMOKE TESTS PASSED")
+          finally:
+              if proc is not None:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=5)
+                  except Exception:
+                      proc.kill()
+              shutil.rmtree(tmp, ignore_errors=True)
+          EOF
+
+  docker:
+    name: Build & Publish Docker Image
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

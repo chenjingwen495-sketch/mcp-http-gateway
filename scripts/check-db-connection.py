@@ -2,8 +2,9 @@
 """One-shot database connectivity check invoked as a subprocess by /admin/api/test.
 
 Environment variables:
-    CHECK_TYPE=mysql  Uses MYSQL_HOST/PORT/USER/PASS/DB
-    CHECK_TYPE=mongo  Uses MONGO_HOST/PORT/USER/PASS/DB/AUTH_SOURCE
+    CHECK_TYPE=mysql     Uses MYSQL_HOST/PORT/USER/PASS/DB
+    CHECK_TYPE=postgres  Uses PG_HOST/PORT/USER/PASS/DB/SSLMODE
+    CHECK_TYPE=mongo     Uses MONGO_HOST/PORT/USER/PASS/DB/AUTH_SOURCE
 
 Prints a single JSON line: {"ok": true, "detail": "..."} or {"ok": false, "error": "..."}.
 """
@@ -35,6 +36,40 @@ def check_mysql():
     return "MySQL connected (database: %s)" % db
 
 
+def check_postgres():
+    try:
+        import psycopg
+        conn = psycopg.connect(
+            host=os.environ.get("PG_HOST", "127.0.0.1"),
+            port=int(os.environ.get("PG_PORT", "5432")),
+            user=os.environ.get("PG_USER", ""),
+            password=os.environ.get("PG_PASS", ""),
+            dbname=os.environ.get("PG_DB", ""),
+            sslmode=os.environ.get("PG_SSLMODE", "").strip() or "prefer",
+            connect_timeout=5,
+            autocommit=True,
+        )
+    except ImportError:
+        import psycopg2
+        conn = psycopg2.connect(
+            host=os.environ.get("PG_HOST", "127.0.0.1"),
+            port=int(os.environ.get("PG_PORT", "5432")),
+            user=os.environ.get("PG_USER", ""),
+            password=os.environ.get("PG_PASS", ""),
+            dbname=os.environ.get("PG_DB", ""),
+            sslmode=os.environ.get("PG_SSLMODE", "").strip() or "prefer",
+            connect_timeout=5,
+        )
+        conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            db = cur.fetchone()[0]
+    finally:
+        conn.close()
+    return "PostgreSQL connected (database: %s)" % db
+
+
 def check_mongo():
     from pymongo import MongoClient
     # Percent-encode user/password in case they contain special URI characters
@@ -64,6 +99,8 @@ def main():
     try:
         if t == "mysql":
             detail = check_mysql()
+        elif t == "postgres":
+            detail = check_postgres()
         elif t == "mongo":
             detail = check_mongo()
         else:

@@ -19,6 +19,26 @@
         "MCP_INSTRUCTIONS": "Read-only MySQL database. Use SHOW TABLES / DESCRIBE <table> before querying, and always add LIMIT on large tables."
       }
     },
+    "postgres-readonly": {
+      "command": "python",
+      "args": [
+        "-u",
+        "scripts/mcp-postgres-readonly.py"
+      ],
+      "roles": ["dev", "biz"],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "PG_HOST": "127.0.0.1",
+        "PG_PORT": "5432",
+        "PG_USER": "readonly_user",
+        "PG_PASS": "CHANGE_ME",
+        "PG_DB": "your_database",
+        "PG_SSLMODE": "prefer",
+        "MCP_DB_NAME": "postgres-readonly",
+        "MCP_TOOL_NAME": "postgres_query",
+        "MCP_INSTRUCTIONS": "Read-only PostgreSQL database. Inspect information_schema.tables / columns before querying, and always add LIMIT on large tables."
+      }
+    },
     "mongodb-readonly": {
       "command": "python",
       "args": [

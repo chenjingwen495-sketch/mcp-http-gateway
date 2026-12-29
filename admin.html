@@ -45,6 +45,15 @@ th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border)}
 .row-between{display:flex;justify-content:space-between;align-items:center;gap:10px}
 #newKeyLabel{max-width:260px;display:inline-block;margin-top:0}
 #newKeyRole{margin-top:0}
+.log-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+#logQuery{max-width:280px;margin-top:0}
+#logLimit{margin-top:0}
+.check-inline{display:inline-flex;align-items:center;gap:5px;font-size:13px;color:#374151;cursor:pointer}
+.check-inline input{width:auto;margin:0}
+.log-box{background:#0f172a;color:#e2e8f0;font-family:Consolas,"SFMono-Regular",Menlo,monospace;font-size:12px;line-height:1.55;border-radius:8px;padding:12px 14px;max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.log-line{padding:1px 0;border-bottom:1px solid rgba(148,163,184,0.12)}
+.log-line:last-child{border-bottom:none}
+.log-empty{color:#94a3b8}
 </style>
 </head>
 <body>
@@ -67,13 +76,32 @@ th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border)}
   <div class="card"><h2>后端状态</h2><div id="statusBox"><span class="muted">加载中…</span></div></div>
   <div class="card">
     <h2>数据库凭证</h2>
-    <p class="muted">修改后点击「保存并重启后端」立即生效，网关进程无需重启；密码留空表示保持不变。</p>
+    <p class="muted">支持 MySQL / PostgreSQL / MongoDB。修改后点击「保存并重启后端」立即生效，网关进程无需重启；密码留空表示保持不变。</p>
     <div id="configBox"></div>
   </div>
   <div class="card">
     <h2>访问 Key（角色分权）</h2>
     <p class="muted">新增或吊销立即生效，无需重启网关。<b>biz</b> 为受限视角（仅开放配置中允许 <code>biz</code> 角色的后端/工具）；<b>dev</b> 开放全部已配置后端（开发运维视角）。</p>
     <div id="keysBox"></div>
+  </div>
+  <div class="card">
+    <div class="row-between">
+      <h2 style="margin:0">最近审计日志</h2>
+      <span id="logMeta" class="muted"></span>
+    </div>
+    <p class="muted" style="margin:6px 0 10px">最新记录显示在最上方，可按 Key 标注、工具名、SQL 片段或客户端 IP 过滤。</p>
+    <div class="log-toolbar">
+      <input id="logQuery" placeholder="关键字过滤（如 mysql_query / 401 / IP）">
+      <select id="logLimit">
+        <option value="20">最近 20 条</option>
+        <option value="50" selected>最近 50 条</option>
+        <option value="100">最近 100 条</option>
+        <option value="200">最近 200 条</option>
+      </select>
+      <button onclick="loadLogs()">刷新日志</button>
+      <label class="check-inline"><input type="checkbox" id="logAutoRefresh" checked>自动刷新（15s）</label>
+    </div>
+    <div id="logsBox" class="log-box"><span class="log-empty">加载中…</span></div>
   </div>
   <div class="card">
     <h2>修改管理密码</h2>
@@ -91,10 +119,11 @@ var token = sessionStorage.getItem('mcpAdminToken') || '';
 var backends = [];
 var FIELD_LABELS = {
   MYSQL_HOST:'地址', MYSQL_PORT:'端口', MYSQL_USER:'账号', MYSQL_PASS:'密码', MYSQL_DB:'库名',
+  PG_HOST:'地址', PG_PORT:'端口', PG_USER:'账号', PG_PASS:'密码', PG_DB:'库名', PG_SSLMODE:'SSL 模式(sslmode)',
   MONGO_HOST:'地址', MONGO_PORT:'端口', MONGO_USER:'账号', MONGO_PASS:'密码', MONGO_DB:'库名',
   MONGO_AUTH_SOURCE:'认证库(authSource)'
 };
-var FIELD_ORDER = ['HOST','PORT','USER','PASS','DB','AUTH_SOURCE'];
+var FIELD_ORDER = ['HOST','PORT','USER','PASS','DB','SSLMODE','AUTH_SOURCE'];
 var STATE_TEXT = {running:'运行中', idle:'空闲（按需启动）', dead:'已停止（下次调用自动重启）'};
 var ROLE_TEXT = {biz:'受限视角 (biz)', dev:'全部后端 (dev)'};
 
@@ -131,7 +160,25 @@ function login(){
   }).catch(function(){ document.getElementById('loginMsg').textContent = '网络错误'; });
 }
 
-function refreshAll(){ loadStatus(); loadConfig(); loadKeys(); }
+function refreshAll(){ loadStatus(); loadConfig(); loadKeys(); loadLogs(); }
+
+function loadLogs(){
+  var q = (document.getElementById('logQuery').value || '').trim();
+  var limit = document.getElementById('logLimit').value || '50';
+  var url = '/admin/api/logs?limit=' + encodeURIComponent(limit) + (q ? '&q=' + encodeURIComponent(q) : '');
+  api(url).then(function(data){
+    var lines = data.lines || [];
+    document.getElementById('logMeta').textContent = (data.log_file || 'mcp-gateway.log') + ' · 共显示 ' + lines.length + ' 条';
+    var box = document.getElementById('logsBox');
+    if (!lines.length) {
+      box.innerHTML = '<span class="log-empty">暂无匹配的审计日志</span>';
+      return;
+    }
+    box.innerHTML = lines.map(function(line){
+      return '<div class="log-line">' + esc(line) + '</div>';
+    }).join('');
+  }).catch(function(){});
+}
 
 function loadStatus(){
   api('/admin/api/status').then(function(data){
@@ -321,7 +368,14 @@ document.getElementById('keysBox').addEventListener('click', function(e){
   else if (action === 'revoke') revokeKey(key);
 });
 document.getElementById('loginPw').addEventListener('keydown', function(e){ if (e.key==='Enter') login(); });
-setInterval(function(){ if (token) loadStatus(); }, 15000);
+document.getElementById('logQuery').addEventListener('keydown', function(e){ if (e.key==='Enter') loadLogs(); });
+document.getElementById('logLimit').addEventListener('change', function(){ loadLogs(); });
+setInterval(function(){
+  if (!token) return;
+  loadStatus();
+  var auto = document.getElementById('logAutoRefresh');
+  if (auto && auto.checked) loadLogs();
+}, 15000);
 
 if (token) { api('/admin/api/status').then(showApp).catch(function(){}); }
 </script>
