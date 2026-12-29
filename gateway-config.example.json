@@ -1,0 +1,43 @@
+{
+  "mcpServers": {
+    "mysql-readonly": {
+      "command": "python",
+      "args": [
+        "-u",
+        "scripts/mcp-mysql-readonly.py"
+      ],
+      "roles": ["dev", "biz"],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "MYSQL_HOST": "127.0.0.1",
+        "MYSQL_PORT": "3306",
+        "MYSQL_USER": "readonly_user",
+        "MYSQL_PASS": "CHANGE_ME",
+        "MYSQL_DB": "your_database",
+        "MCP_DB_NAME": "mysql-readonly",
+        "MCP_TOOL_NAME": "mysql_query",
+        "MCP_INSTRUCTIONS": "Read-only MySQL database. Use SHOW TABLES / DESCRIBE <table> before querying, and always add LIMIT on large tables."
+      }
+    },
+    "mongodb-readonly": {
+      "command": "python",
+      "args": [
+        "-u",
+        "scripts/mcp-mongodb-readonly.py"
+      ],
+      "roles": ["dev"],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "MONGO_HOST": "127.0.0.1",
+        "MONGO_PORT": "27017",
+        "MONGO_USER": "readonly_user",
+        "MONGO_PASS": "CHANGE_ME",
+        "MONGO_DB": "your_database",
+        "MONGO_AUTH_SOURCE": "admin",
+        "MCP_DB_NAME": "mongo-readonly",
+        "MCP_TOOL_NAME": "mongo_query",
+        "MCP_INSTRUCTIONS": "Read-only MongoDB database. Use list_collections first and always pass filter/limit."
+      }
+    }
+  }
+}

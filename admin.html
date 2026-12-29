@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP HTTP Gateway 管理后台</title>
+<style>
+:root{--primary:#2563eb;--ok:#16a34a;--bad:#dc2626;--border:#e5e7eb;--muted:#6b7280}
+*{box-sizing:border-box}
+body{margin:0;font-family:"Microsoft YaHei","Segoe UI",system-ui,sans-serif;background:#f3f4f6;color:#111827}
+.card{background:#fff;border:1px solid var(--border);border-radius:10px;padding:18px 22px;margin:14px auto;max-width:960px}
+h1{font-size:20px;margin:0 0 6px}
+h2{font-size:16px;margin:0 0 12px}
+h3{font-size:14px;margin:0 0 10px}
+.muted{color:var(--muted);font-size:13px}
+.mono{font-family:Consolas,monospace;font-size:13px}
+input,select{padding:7px 10px;border:1px solid var(--border);border-radius:6px;font-size:14px;margin-top:3px;background:#fff}
+input{width:100%}
+input:focus,select:focus{outline:2px solid #bfdbfe;border-color:var(--primary)}
+button{padding:7px 14px;border:1px solid var(--border);border-radius:6px;background:#fff;cursor:pointer;font-size:13px}
+button:hover{background:#f9fafb}
+button.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+button.primary:hover{background:#1d4ed8}
+button.danger{color:var(--bad);border-color:#fecaca}
+button.danger:hover{background:#fef2f2}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;margin-right:4px}
+.badge.ok{background:#dcfce7;color:var(--ok)}
+.badge.bad{background:#fee2e2;color:var(--bad)}
+.badge.idle{background:#f3f4f6;color:var(--muted)}
+.badge.biz{background:#dbeafe;color:#1d4ed8}
+.badge.dev{background:#fef3c7;color:#b45309}
+.backend-row{display:flex;gap:12px;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.backend-row:last-child{border-bottom:none}
+.backend-form{border:1px solid var(--border);border-radius:8px;padding:14px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px}
+.grid label{font-size:13px;color:#374151}
+.actions{display:flex;gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.msg{font-size:13px}
+.msg.ok{color:var(--ok)}
+.msg.bad{color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border)}
+#loginView{max-width:400px;margin-top:12vh}
+#loginView button{width:100%;margin-top:10px}
+.row-between{display:flex;justify-content:space-between;align-items:center;gap:10px}
+#newKeyLabel{max-width:260px;display:inline-block;margin-top:0}
+#newKeyRole{margin-top:0}
+</style>
+</head>
+<body>
+
+<div id="loginView" class="card">
+  <h1>MCP HTTP Gateway 管理后台</h1>
+  <p class="muted">请输入管理密码登录（密码保存在服务端的 admin-password.txt）</p>
+  <input type="password" id="loginPw" placeholder="管理密码" autocomplete="current-password">
+  <button class="primary" onclick="login()">登录</button>
+  <p id="loginMsg" class="msg bad"></p>
+</div>
+
+<div id="appView" hidden>
+  <div class="card">
+    <div class="row-between">
+      <h1 id="appTitle">MCP HTTP Gateway 管理后台</h1>
+      <div class="row-between"><span id="version" class="muted"></span><button onclick="logout()">退出登录</button></div>
+    </div>
+  </div>
+  <div class="card"><h2>后端状态</h2><div id="statusBox"><span class="muted">加载中…</span></div></div>
+  <div class="card">
+    <h2>数据库凭证</h2>
+    <p class="muted">修改后点击「保存并重启后端」立即生效，网关进程无需重启；密码留空表示保持不变。</p>
+    <div id="configBox"></div>
+  </div>
+  <div class="card">
+    <h2>访问 Key（角色分权）</h2>
+    <p class="muted">新增或吊销立即生效，无需重启网关。<b>biz</b> 为受限视角（仅开放配置中允许 <code>biz</code> 角色的后端/工具）；<b>dev</b> 开放全部已配置后端（开发运维视角）。</p>
+    <div id="keysBox"></div>
+  </div>
+  <div class="card">
+    <h2>修改管理密码</h2>
+    <div class="grid">
+      <label>当前密码<input type="password" id="pwCurrent" autocomplete="current-password"></label>
+      <label>新密码（至少 8 位）<input type="password" id="pwNew" autocomplete="new-password"></label>
+      <label>确认新密码<input type="password" id="pwNew2" autocomplete="new-password"></label>
+    </div>
+    <div class="actions"><button class="primary" onclick="changePassword()">修改密码</button><span id="pwMsg" class="msg"></span></div>
+  </div>
+</div>
+
+<script>
+var token = sessionStorage.getItem('mcpAdminToken') || '';
+var backends = [];
+var FIELD_LABELS = {
+  MYSQL_HOST:'地址', MYSQL_PORT:'端口', MYSQL_USER:'账号', MYSQL_PASS:'密码', MYSQL_DB:'库名',
+  MONGO_HOST:'地址', MONGO_PORT:'端口', MONGO_USER:'账号', MONGO_PASS:'密码', MONGO_DB:'库名',
+  MONGO_AUTH_SOURCE:'认证库(authSource)'
+};
+var FIELD_ORDER = ['HOST','PORT','USER','PASS','DB','AUTH_SOURCE'];
+var STATE_TEXT = {running:'运行中', idle:'空闲（按需启动）', dead:'已停止（下次调用自动重启）'};
+var ROLE_TEXT = {biz:'受限视角 (biz)', dev:'全部后端 (dev)'};
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+
+function api(path, opts){
+  opts = opts || {};
+  opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers || {});
+  if (token) opts.headers['X-Admin-Token'] = token;
+  return fetch(path, opts).then(function(res){
+    if (res.status === 401) { showLogin('未登录或会话已过期，请重新登录'); throw new Error('unauthorized'); }
+    return res.json();
+  });
+}
+
+function showLogin(msg){
+  document.getElementById('appView').hidden = true;
+  document.getElementById('loginView').style.display = '';
+  document.getElementById('loginMsg').textContent = msg || '';
+}
+function showApp(){
+  document.getElementById('loginView').style.display = 'none';
+  document.getElementById('appView').hidden = false;
+  refreshAll();
+}
+function logout(){ token=''; sessionStorage.removeItem('mcpAdminToken'); showLogin(''); }
+
+function login(){
+  var pw = document.getElementById('loginPw').value;
+  fetch('/admin/api/login', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({password: pw})}).then(function(r){return r.json();}).then(function(data){
+    if (data.token) { token = data.token; sessionStorage.setItem('mcpAdminToken', token); showApp(); }
+    else document.getElementById('loginMsg').textContent = data.error || '登录失败';
+  }).catch(function(){ document.getElementById('loginMsg').textContent = '网络错误'; });
+}
+
+function refreshAll(){ loadStatus(); loadConfig(); loadKeys(); }
+
+function loadStatus(){
+  api('/admin/api/status').then(function(data){
+    if (data.server_name) {
+      document.getElementById('appTitle').textContent = data.server_name + ' 管理后台';
+    }
+    document.getElementById('version').textContent = 'v' + data.version + ' · 已运行 ' + fmtUptime(data.uptime_seconds);
+    document.getElementById('statusBox').innerHTML = data.backends.map(function(b){
+      var cls = b.state==='running' ? 'ok' : (b.state==='dead' ? 'bad' : 'idle');
+      var rolesHtml = (b.roles || []).map(function(r){
+        return '<span class="badge ' + esc(r) + '">' + esc(r) + '</span>';
+      }).join('');
+      return '<div class="backend-row"><b>' + esc(b.name) + '</b><span class="muted">' + esc(b.tool) +
+        '</span>' + rolesHtml + '<span class="badge ' + cls + '">' + (STATE_TEXT[b.state]||esc(b.state)) + '</span></div>';
+    }).join('');
+  }).catch(function(){});
+}
+
+function fmtUptime(s){
+  var d=Math.floor(s/86400), h=Math.floor(s%86400/3600), m=Math.floor(s%3600/60);
+  return (d?d+' 天 ':'') + h + ' 小时 ' + m + ' 分';
+}
+
+function loadConfig(){
+  api('/admin/api/config').then(function(data){
+    backends = data.backends;
+    document.getElementById('configBox').innerHTML = data.backends.map(renderBackendForm).join('');
+  }).catch(function(){});
+}
+
+function fieldOrder(k){
+  for (var i=0;i<FIELD_ORDER.length;i++) if (k.indexOf(FIELD_ORDER[i], k.length - FIELD_ORDER[i].length) >= 0) return i;
+  return 99;
+}
+
+function renderBackendForm(b){
+  var keys = Object.keys(b.fields);
+  if (!keys.length) {
+    var tip = b.type === 'business'
+      ? '多工具后端：保存任意数据库配置时会自动联动热重启'
+      : '非数据库后端，不支持在页面编辑凭证';
+    return '<div class="backend-form"><h3>' + esc(b.name) + ' <span class="muted">(' + esc(b.tool) + ')</span></h3><p class="muted" style="margin:0">' + tip + '</p></div>';
+  }
+  keys.sort(function(a,c){return fieldOrder(a)-fieldOrder(c);});
+  var inputs = keys.map(function(k){
+    var isPass = k.indexOf('_PASS') >= 0;
+    return '<label>' + (FIELD_LABELS[k]||esc(k)) +
+      '<input id="f_' + esc(b.name) + '_' + esc(k) + '" value="' + esc(b.fields[k]) + '"' +
+      (isPass ? ' type="password" autocomplete="new-password" placeholder="留空表示保持不变"' : '') +
+      '></label>';
+  }).join('');
+  return '<div class="backend-form"><h3>' + esc(b.name) + ' <span class="muted">(' + esc(b.type) + ' · ' + esc(b.tool) + ')</span></h3>' +
+    '<div class="grid">' + inputs + '</div>' +
+    '<div class="actions"><button data-action="test" data-name="' + esc(b.name) + '">测试连接</button>' +
+    '<button class="primary" data-action="save" data-name="' + esc(b.name) + '">保存并重启后端</button>' +
+    '<span id="msg_' + esc(b.name) + '" class="msg"></span></div></div>';
+}
+
+function collectFields(name){
+  var b = null;
+  for (var i=0;i<backends.length;i++) if (backends[i].name===name) b=backends[i];
+  var fields = {};
+  if (!b) return fields;
+  Object.keys(b.fields).forEach(function(k){
+    var el = document.getElementById('f_' + name + '_' + k);
+    if (el) fields[k] = el.value.trim();
+  });
+  return fields;
+}
+
+function setMsg(name, text, ok){
+  var el = document.getElementById('msg_' + name);
+  if (el) { el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'bad'); }
+}
+
+function testConn(name){
+  setMsg(name, '测试中…', true);
+  api('/admin/api/test', {method:'POST', body: JSON.stringify({name:name, fields:collectFields(name)})})
+    .then(function(data){
+      setMsg(name, data.ok ? '✅ ' + (data.detail||'连接成功') : '❌ ' + (data.error||'连接失败'), data.ok);
+    }).catch(function(e){ if (e.message!=='unauthorized') setMsg(name, '❌ ' + e.message, false); });
+}
+
+function saveConfig(name){
+  if (!confirm('保存并重启后端「' + name + '」？\n网关进程本身不会重启。')) return;
+  setMsg(name, '保存中…', true);
+  api('/admin/api/config', {method:'POST', body: JSON.stringify({name:name, fields:collectFields(name)})})
+    .then(function(data){
+      if (data.ok) {
+        setMsg(name, '✅ 已保存，相关后端已热重启（下次调用自动拉起）', true);
+        loadStatus();
+      } else {
+        setMsg(name, '❌ ' + (data.error || '保存失败'), false);
+      }
+    }).catch(function(e){ if (e.message!=='unauthorized') setMsg(name, '❌ 保存失败', false); });
+}
+
+function loadKeys(){
+  api('/admin/api/keys').then(function(data){
+    var rows = data.keys.map(function(k){
+      var r = k.role === 'biz' ? 'biz' : 'dev';
+      var ops = k.revoked ? '' :
+        '<button data-action="copy" data-key="' + esc(k.key) + '">复制客户端配置</button> ' +
+        '<button class="danger" data-action="revoke" data-key="' + esc(k.key) + '">吊销</button>';
+      return '<tr><td class="mono">' + esc(k.key) + '</td><td>' + esc(k.label) + '</td>' +
+        '<td><span class="badge ' + r + '">' + (ROLE_TEXT[r]||esc(r)) + '</span></td>' +
+        '<td>' + (k.revoked ? '<span class="badge bad">已吊销</span>' : '<span class="badge ok">有效</span>') + '</td>' +
+        '<td>' + ops + '</td></tr>';
+    }).join('');
+    document.getElementById('keysBox').innerHTML =
+      '<div class="actions"><input id="newKeyLabel" placeholder="标注（这个 key 给谁用）">' +
+      '<select id="newKeyRole"><option value="biz">受限视角 (biz)</option><option value="dev">全部后端 (dev)</option></select>' +
+      '<button class="primary" data-action="add-key">生成新 key</button></div>' +
+      '<table><tr><th>key</th><th>标注</th><th>角色</th><th>状态</th><th>操作</th></tr>' + rows + '</table>';
+  }).catch(function(){});
+}
+
+function addKey(){
+  var label = document.getElementById('newKeyLabel').value.trim();
+  var role = document.getElementById('newKeyRole').value;
+  if (!label) { alert('请填写标注'); return; }
+  api('/admin/api/keys', {method:'POST', body: JSON.stringify({label:label, role:role})}).then(function(data){
+    if (data.key) {
+      alert('新 key 已生成并立即生效（角色: ' + data.role + '）：\n\n' + data.key);
+      loadKeys();
+    } else {
+      alert(data.error || '生成失败');
+    }
+  }).catch(function(){});
+}
+
+function revokeKey(key){
+  if (!confirm('吊销 key ' + key + '？\n使用它的客户端将立即无法访问。')) return;
+  api('/admin/api/keys/revoke', {method:'POST', body: JSON.stringify({key:key})}).then(function(){ loadKeys(); }).catch(function(){});
+}
+
+function copyConfig(key){
+  api('/admin/api/client-config?key=' + encodeURIComponent(key)).then(function(cfg){
+    copyText(JSON.stringify(cfg, null, 2));
+  }).catch(function(){});
+}
+
+function copyText(text){
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(function(){ alert('已复制到剪贴板'); });
+    return;
+  }
+  var ta = document.createElement('textarea');
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); alert('已复制到剪贴板'); } catch (e) { alert(text); }
+  ta.remove();
+}
+
+function changePassword(){
+  var cur = document.getElementById('pwCurrent').value;
+  var n1 = document.getElementById('pwNew').value;
+  var n2 = document.getElementById('pwNew2').value;
+  var msgEl = document.getElementById('pwMsg');
+  if (n1 !== n2) { msgEl.textContent = '两次输入的新密码不一致'; msgEl.className='msg bad'; return; }
+  api('/admin/api/password', {method:'POST', body: JSON.stringify({current:cur, new:n1})}).then(function(data){
+    if (data.ok) {
+      msgEl.textContent = '✅ 管理密码已修改'; msgEl.className='msg ok';
+      document.getElementById('pwCurrent').value='';
+      document.getElementById('pwNew').value='';
+      document.getElementById('pwNew2').value='';
+    } else {
+      msgEl.textContent = '❌ ' + (data.error || '修改失败'); msgEl.className='msg bad';
+    }
+  }).catch(function(e){ if (e.message!=='unauthorized'){ msgEl.textContent='❌ 修改失败'; msgEl.className='msg bad'; } });
+}
+
+document.getElementById('configBox').addEventListener('click', function(e){
+  var btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  var action = btn.getAttribute('data-action');
+  var name = btn.getAttribute('data-name');
+  if (action === 'test') testConn(name);
+  else if (action === 'save') saveConfig(name);
+});
+document.getElementById('keysBox').addEventListener('click', function(e){
+  var btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  var action = btn.getAttribute('data-action');
+  var key = btn.getAttribute('data-key');
+  if (action === 'add-key') addKey();
+  else if (action === 'copy') copyConfig(key);
+  else if (action === 'revoke') revokeKey(key);
+});
+document.getElementById('loginPw').addEventListener('keydown', function(e){ if (e.key==='Enter') login(); });
+setInterval(function(){ if (token) loadStatus(); }, 15000);
+
+if (token) { api('/admin/api/status').then(showApp).catch(function(){}); }
+</script>
+</body>
+</html>

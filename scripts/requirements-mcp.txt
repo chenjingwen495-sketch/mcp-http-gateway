@@ -1,0 +1,3 @@
+# Dependencies for the bundled read-only database MCP backends
+mysql-connector-python>=9.0.0
+pymongo>=4.10.0

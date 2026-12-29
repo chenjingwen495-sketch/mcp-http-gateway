@@ -1,0 +1,28 @@
+# Runtime data, credentials, keys, logs, and local artifacts
+data/
+gateway-config.json
+gateway-config.json.*
+mcp-gateway-keys.txt
+admin-password.txt
+client-config-*.json
+*.log
+*.log.*
+*.bak
+*.tmp
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment and editor files
+.env
+.env.*
+.vscode/
+.idea/
+.zcode/
+
+# OS metadata
+.DS_Store
+Thumbs.db
